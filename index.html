@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <title>Shadow Sprinters – Prototype</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    html, body {
+      margin: 0; padding: 0; background: #0f0f13; color: #eaeef2; font-family: system-ui, Segoe UI, Roboto, Arial, sans-serif;
+    }
+    #wrap {
+      display: flex; gap: 16px; padding: 16px; box-sizing: border-box;
+    }
+    #ui {
+      width: 320px; max-width: 35vw; font-size: 14px; line-height: 1.4;
+    }
+    #ui h1 { font-size: 20px; margin: 0 0 8px; }
+    #ui .panel { background:#151925; border:1px solid #252a3a; border-radius:8px; padding:12px; margin-bottom:12px; }
+    #game {
+      position: relative;
+    }
+    canvas {
+      background: #1a1e2a;
+      border: 1px solid #2b3148;
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35), inset 0 0 80px rgba(0,0,0,0.2);
+    }
+    .badge {
+      display:inline-block; padding:2px 8px; border-radius:999px; background:#20263a; border:1px solid #2b3148; font-size:12px; margin-right:6px;
+    }
+    .kbd {
+      background:#22283d; border:1px solid #36405f; padding:2px 6px; border-radius:4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px;
+    }
+    .hint { color:#b9c2d3; }
+    .ok { color:#6be675; }
+    .warn { color:#ffce5a; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div id="ui">
+      <h1>Shadow Sprinters <span class="badge">Prototype</span></h1>
+      <div class="panel">
+        <div><strong>Doel:</strong> Beweeg beide spelers naar de <span class="ok">groene finish‑zone</span>. Blijf uit het licht.</div>
+      </div>
+      <div class="panel">
+        <strong>Besturing</strong>
+        <ul>
+          <li>Speler 1: <span class="kbd">W</span><span class="kbd">A</span><span class="kbd">S</span><span class="kbd">D</span> bewegen, <span class="kbd">E</span> schaduw‑bubbel</li>
+          <li>Speler 2: <span class="kbd">↑</span><span class="kbd">←</span><span class="kbd">↓</span><span class="kbd">→</span> bewegen, <span class="kbd">/</span> (slash) schaduw‑bubbel</li>
+          <li>Je kunt kisten <em>duwen</em> om licht te blokkeren</li>
+        </ul>
+        <div class="hint">Tip: je kunt <em>niet</em> diagonaal duwen. Gebruik kisten om gangetjes in schaduw te maken.</div>
+      </div>
+      <div class="panel" id="status"></div>
+      <div class="panel" id="win" style="display:none;">
+        <strong class="ok">Gewonnen!</strong> Beide spelers staan in de finish‑zone. Druk op <span class="kbd">R</span> om opnieuw te starten.
+      </div>
+    </div>
+    <div id="game">
+      <canvas id="c" width="960" height="600"></canvas>
+    </div>
+  </div>
+
+  <script>
+    // ====== HELPER FUNCTIES (geometrie) ======
+    const TAU = Math.PI * 2;
+
+    function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+    function rect(x, y, w, h) { return {x, y, w, h}; }
+    function centerOf(r) { return { x: r.x + r.w/2, y: r.y + r.h/2 }; }
+
+    function aabbOverlap(a, b) {
+      return !(a.x + a.w <= b.x || a.x >= b.x + b.w || a.y + a.h <= b.y || a.y >= b.y + b.h);
+    }
+
+    // Lijnsegment intersectie (p1->p2) met (p3->p4)
+    function segIntersects(p1, p2, p3, p4) {
+      const d = (p2.x - p1.x) * (p4.y - p3.y) - (p2.y - p1.y) * (p4.x - p3.x);
+      if (d === 0) return false; // parallel
+      const u = ((p3.x - p1.x) * (p4.y - p3.y) - (p3.y - p1.y) * (p4.x - p3.x)) / d;
+      const v = ((p3.x - p1.x) * (p2.y - p1.y) - (p3.y - p1.y) * (p2.x - p1.x)) / d;
+      return u >= 0 && u <= 1 && v >= 0 && v <= 1;
+    }
+
+    function lineIntersectsRect(p1, p2, r) {
+      const e1 = [{x:r.x, y:r.y}, {x:r.x+r.w, y:r.y}];
+      const e2 = [{x:r.x+r.w, y:r.y}, {x:r.x+r.w, y:r.y+r.h}];
+      const e3 = [{x:r.x+r.w, y:r.y+r.h}, {x:r.x, y:r.y+r.h}];
+      const e4 = [{x:r.x, y:r.y+r.h}, {x:r.x, y:r.y}];
+      return segIntersects(p1, p2, e1[0], e1[1]) ||
+             segIntersects(p1, p2, e2[0], e2[1]) ||
+             segIntersects(p1, p2, e3[0], e3[1]) ||
+             segIntersects(p1, p2, e4[0], e4[1]);
+    }
+
+    function pointInRect(p, r) {
+      return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+    }
+
+    // ====== SPEL TOESTAND ======
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const winEl = document.getElementById('win');
+
+    const world = {
+      W: canvas.width,
+      H: canvas.height,
+      speed: 180, // px/s
+      players: [],
+      walls: [],
+      boxes: [],
+      lights: [],
+      goal: rect(840, 60, 80, 80)
+    };
+
+    function resetLevel() {
+      world.players = [
+        makePlayer(80, 520, '#6be675', 'E'), // P1
+        makePlayer(140, 520, '#5ec8ff', 'Slash') // P2
+      ];
+      world.walls = [
+        // buitengrenzen
+        rect(0,0,960,20), rect(0,580,960,20), rect(0,0,20,600), rect(940,0,20,600),
+
+        // middenstructuren
+        rect(260, 120, 20, 360),
+        rect(520, 20, 20, 300),
+        rect(520, 440, 20, 160),
+
+        // kleine muurtjes
+        rect(720, 160, 200, 20),
+        rect(720, 160, 20, 160),
+      ];
+
+      world.boxes = [
+        rect(220, 500, 40, 40),
+        rect(300, 240, 40, 40),
+        rect(600, 360, 40, 40),
+      ];
+
+      world.lights = [
+        makeLight(360, 180, 190),
+        makeLight(700, 360, 210),
+        makeLight(870, 120, 140),
+      ];
+    }
+
+    function makePlayer(x, y, color, bubbleKeyCode) {
+      return {
+        x, y, w: 26, h: 26, color,
+        vx: 0, vy: 0,
+        bubbleKey: bubbleKeyCode, // event.code
+        bubbleActive: false,
+        bubbleTime: 1.2, // seconden actief
+        bubbleRemain: 0,
+        bubbleCooldown: 4.0,
+        bubbleCDRemain: 0,
+      };
+    }
+
+    function makeLight(x, y, r) {
+      return { x, y, r };
+    }
+
+    resetLevel();
+
+    // ====== INPUT ======
+    const keys = new Set();
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'r' || e.key === 'R') { winEl.style.display='none'; resetLevel(); }
+      keys.add(e.code);
+    });
+    window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+    // ====== LICHT/SCHADUW LOGICA ======
+    function isLitPoint(px, py, occluders) {
+      for (const L of world.lights) {
+        const dx = px - L.x, dy = py - L.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist <= L.r) {
+          // check occlusie door boxen + muren
+          const p1 = {x: L.x, y: L.y};
+          const p2 = {x: px, y: py};
+          let blocked = false;
+          for (const R of occluders) {
+            if (lineIntersectsRect(p1, p2, R)) { blocked = true; break; }
+          }
+          if (!blocked) return true; // verlicht en NIET geblokkeerd
+        }
+      }
+      return false;
+    }
+
+    function canStandInShadow(rectCandidate) {
+      const c = centerOf(rectCandidate);
+      // occluders zijn muren + boxen
+      const occluders = world.walls.concat(world.boxes);
+      return !isLitPoint(c.x, c.y, occluders);
+    }
+
+    // ====== COLLISIE + Duwen (Sokoban-achtig) ======
+    function tryMoveEntity(entity, dx, dy) {
+      let newRect = rect(entity.x + dx, entity.y + dy, entity.w, entity.h);
+
+      // botsing met muren
+      for (const w of world.walls) {
+        if (aabbOverlap(newRect, w)) return false; // geblokkeerd
+      }
+      // botsing met boxen -> proberen duwen
+      for (let i=0;i<world.boxes.length;i++) {
+        const b = world.boxes[i];
+        if (aabbOverlap(newRect, b)) {
+          // Duwen alleen recht (niet diagonaal)
+          if (dx !== 0 && dy !== 0) return false;
+          const pushRect = rect(b.x + dx, b.y + dy, b.w, b.h);
+
+          // kan box verplaatst worden?
+          // check muren + andere boxen
+          for (const w of world.walls) if (aabbOverlap(pushRect, w)) return false;
+          for (let j=0;j<world.boxes.length;j++) {
+            if (j===i) continue;
+            if (aabbOverlap(pushRect, world.boxes[j])) return false;
+          }
+          // verplaats box
+          b.x += dx; b.y += dy;
+
+          // Als box in finish/goal schuift — prima; verder geen speciale logica
+        }
+      }
+      // niets blokkeert: verplaatsen
+      entity.x += dx; entity.y += dy;
+      return true;
+    }
+
+    // ====== GAME LOOP ======
+    let last = performance.now();
+
+    function update(dt) {
+      // input -> velocity
+      const p1 = world.players[0];
+      const p2 = world.players[1];
+
+      function applyInput(p, up, left, down, right, bubbleKey) {
+        let vx = 0, vy = 0;
+        if (keys.has(up)) vy -= 1;
+        if (keys.has(down)) vy += 1;
+        if (keys.has(left)) vx -= 1;
+        if (keys.has(right)) vx += 1;
+
+        // normaliseer
+        if (vx !== 0 || vy !== 0) {
+          const len = Math.hypot(vx, vy);
+          vx /= len; vy /= len;
+        }
+        p.vx = vx; p.vy = vy;
+
+        // Bubble ability
+        if (keys.has(bubbleKey) && !p.bubbleActive && p.bubbleCDRemain <= 0) {
+          p.bubbleActive = true;
+          p.bubbleRemain = p.bubbleTime;
+          p.bubbleCDRemain = p.bubbleCooldown + p.bubbleTime; // CD start wanneer geactiveerd
+        }
+      }
+
+      applyInput(p1, 'KeyW','KeyA','KeyS','KeyD', p1.bubbleKey);
+      applyInput(p2, 'ArrowUp','ArrowLeft','ArrowDown','ArrowRight', p2.bubbleKey);
+
+      // update bubble timers
+      for (const p of world.players) {
+        if (p.bubbleActive) {
+          p.bubbleRemain -= dt;
+          if (p.bubbleRemain <= 0) {
+            p.bubbleActive = false;
+            p.bubbleRemain = 0;
+          }
+        }
+        if (p.bubbleCDRemain > 0) p.bubbleCDRemain -= dt;
+      }
+
+      // bewegen met licht- en botsingsregels
+      for (const p of world.players) {
+        const speed = world.speed * dt;
+        let dx = p.vx * speed;
+        let dy = p.vy * speed;
+
+        if (dx === 0 && dy === 0) continue;
+
+        // Beperk wereldrand
+        const nx = clamp(p.x + dx, 0, world.W - p.w);
+        const ny = clamp(p.y + dy, 0, world.H - p.h);
+        dx = nx - p.x; dy = ny - p.y;
+
+        // Lichtregel: je mag niet naar een plek bewegen die verlicht is (tenzij bubble actief)
+        const candidate = rect(p.x + dx, p.y + dy, p.w, p.h);
+        const allowedByShadow = canStandInShadow(candidate) || p.bubbleActive;
+
+        if (!allowedByShadow) continue; // hard stop in licht
+
+        // proberen te verplaatsen (incl. duwen)
+        tryMoveEntity(p, dx, dy);
+      }
+
+      // winconditie
+      const allInGoal = world.players.every(pl => aabbOverlap(rect(pl.x, pl.y, pl.w, pl.h), world.goal));
+      if (allInGoal) {
+        winEl.style.display = 'block';
+      } else {
+        winEl.style.display = 'none';
+      }
+    }
+
+    function drawLightsLayer() {
+      // Teken lichte gebieden (geel) en schaduw-bubbels (donkere cirkel)
+      // (NB: occlusie wordt in gameplay berekend; render is sfeervol)
+      for (const L of world.lights) {
+        const g = ctx.createRadialGradient(L.x, L.y, 0, L.x, L.y, L.r);
+        g.addColorStop(0, 'rgba(255,240,180,0.85)');
+        g.addColorStop(0.5, 'rgba(255,228,120,0.35)');
+        g.addColorStop(1, 'rgba(255,220,100,0.0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(L.x, L.y, L.r, 0, TAU);
+        ctx.fill();
+      }
+
+      // Visuele schaduw-bubbels
+      for (const p of world.players) {
+        if (p.bubbleActive) {
+          ctx.save();
+          const c = centerOf(rect(p.x, p.y, p.w, p.h));
+          const R = 70;
+          const g = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, R);
+          g.addColorStop(0, 'rgba(15,20,30,0.95)');
+          g.addColorStop(1, 'rgba(15,20,30,0.0)');
+          ctx.globalCompositeOperation = 'multiply';
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, R, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0,0,canvas.width, canvas.height);
+
+      // vloer
+      ctx.fillStyle = '#101522';
+      ctx.fillRect(0,0,canvas.width, canvas.height);
+
+      // goal
+      ctx.fillStyle = 'rgba(60, 200, 100, 0.25)';
+      ctx.fillRect(world.goal.x, world.goal.y, world.goal.w, world.goal.h);
+      ctx.strokeStyle = '#6be675';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(world.goal.x, world.goal.y, world.goal.w, world.goal.h);
+
+      // muren
+      ctx.fillStyle = '#2b3148';
+      for (const w of world.walls) {
+        ctx.fillRect(w.x, w.y, w.w, w.h);
+      }
+
+      // kisten
+      for (const b of world.boxes) {
+        ctx.fillStyle = '#8b6b3a';
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.strokeStyle = '#3f2d14';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(b.x+0.5, b.y+0.5, b.w-1, b.h-1);
+      }
+
+      // licht
+      drawLightsLayer();
+
+      // spelers
+      for (const p of world.players) {
+        const c = centerOf(rect(p.x,p.y,p.w,p.h));
+        // Bepaal of speler verlicht is (voor kleuraccent)
+        const lit = isLitPoint(c.x, c.y, world.walls.concat(world.boxes)) && !p.bubbleActive;
+
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.fillStyle = lit ? '#d7d7d7' : p.color;
+        ctx.strokeStyle = lit ? '#ffde7a' : '#0b0f16';
+        ctx.lineWidth = 2;
+
+        // rond vierkantje
+        const r = 6;
+        roundRect(ctx, 0, 0, p.w, p.h, r);
+        ctx.fill();
+        ctx.stroke();
+
+        // oogje/indicator richting
+        ctx.fillStyle = lit ? '#8a7d52' : '#0b0f16';
+        ctx.beginPath();
+        ctx.arc(p.w/2, p.h/2, 3, 0, TAU);
+        ctx.fill();
+
+        // bubble cooldown bar
+        const cd = Math.max(0, p.bubbleCDRemain);
+        const norm = 1 - Math.min(cd / (p.bubbleCooldown + p.bubbleTime), 1);
+        ctx.fillStyle = '#20263a';
+        ctx.fillRect(0, -6, p.w, 4);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(0, -6, p.w * norm, 4);
+
+        ctx.restore();
+      }
+
+      // HUD status
+      const p1 = world.players[0], p2 = world.players[1];
+      const s1 = p1.bubbleActive ? 'Actief' : (p1.bubbleCDRemain>0 ? 'Cooldown' : 'Klaar');
+      const s2 = p2.bubbleActive ? 'Actief' : (p2.bubbleCDRemain>0 ? 'Cooldown' : 'Klaar');
+      statusEl.innerHTML = `
+        <div><strong>Status</strong></div>
+        <div>Speler 1 bubbel: <span class="${p1.bubbleActive?'ok':(p1.bubbleCDRemain>0?'warn':'ok')}">${s1}</span></div>
+        <div>Speler 2 bubbel: <span class="${p2.bubbleActive?'ok':(p2.bubbleCDRemain>0?'warn':'ok')}">${s2}</span></div>
+        <div class="hint">Druk op <span class="kbd">R</span> om opnieuw te starten.</div>
+      `;
+    }
+
+    function roundRect(ctx, x, y, w, h, r) {
+      const rr = Math.min(r, w/2, h/2);
+      ctx.beginPath();
+      ctx.moveTo(x+rr, y);
+      ctx.arcTo(x+w, y, x+w, y+h, rr);
+      ctx.arcTo(x+w, y+h, x, y+h, rr);
+      ctx.arcTo(x, y+h, x, y, rr);
+      ctx.arcTo(x, y, x+w, y, rr);
+      ctx.closePath();
+    }
+
+    function loop(t) {
+      const dt = Math.min(0.033, (t - last) / 1000); // clamp 30ms
+      last = t;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
